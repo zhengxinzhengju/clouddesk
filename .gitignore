@@ -1,0 +1,32 @@
+# 运行时产物（持久化状态、审计日志）
+data/
+*.jsonl
+!testdata/**/*.jsonl
+
+# 构建产物与二进制
+/clouddesk-*
+/mgmt-server
+/session-server
+/demo
+*.exe
+*.test
+*.out
+
+# 本地覆盖配置与密钥
+.env
+.env.*
+*.local.toml
+
+# 编辑器与系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# 原生构建目录
+native/**/build/
+native/**/cmake-build-*/
+
+# 调试日志
+*.log

@@ -1,0 +1,29 @@
+[Unit]
+Description=CloudDesk instance agent (headless session)
+Documentation=https://example.invalid/clouddesk/docs/agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Foreground process; the binary is built from native/agent (see README.md).
+Type=simple
+# Dedicated unprivileged user; input injection needs the seat/group grants
+# documented in README.md (video/input groups or uinput udev rules).
+User=clouddesk-agent
+Group=clouddesk-agent
+EnvironmentFile=/etc/clouddesk/agent.env
+ExecStart=/opt/clouddesk/bin/clouddesk-agent --config /etc/clouddesk/agent.conf
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# Hardening: the agent only needs its own state directory and the display socket.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/clouddesk-agent
+
+[Install]
+WantedBy=multi-user.target

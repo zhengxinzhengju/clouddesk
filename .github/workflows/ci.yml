@@ -1,0 +1,103 @@
+# CloudDesk CI (R-1)
+#
+# Two jobs:
+#   * linux-race — the authoritative gate: builds, vets and runs the whole test
+#     suite with the race detector on Linux.
+#   * cross-test — proves the tree stays portable (Linux, Windows, macOS).
+#
+# IMPORTANT (read before changing): the development machine has no cgo
+# toolchain, so `go test -race` CANNOT be executed locally — the race job is
+# verified by configuration review only. The first CI run must be checked
+# manually (look for "WARNING: DATA RACE" in the log and for a green
+# linux-race job).
+#
+# The project is dependency-free (stdlib only, no go.sum), so the module cache
+# step is cheap; it is kept because Go's own build/test caches are what actually
+# dominate a cold run.
+name: CI
+
+on:
+  push:
+    branches: [main, master, "release/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Keep the build reproducible and the logs tidy.
+  CGO_ENABLED: "0"
+  GOFLAGS: "-trimpath"
+
+jobs:
+  linux-race:
+    name: linux-race (go test -race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          # No go.sum in this repository: the module cache is keyed on go.mod.
+          cache-dependency-path: go.mod
+
+      - name: Show toolchain
+        run: go version && go env GOOS GOARCH CGO_ENABLED
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # -race needs cgo on Linux; the runner has gcc, so enable it for this job
+      # only. Timeouts are generous: the e2e tests start real processes.
+      - name: Test (race)
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race ./... -count=1 -timeout 10m
+
+  cross-test:
+    name: cross-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    # macOS is informational only: no macOS machine exists on this team, the
+    # tree is stdlib-only, and Linux + Windows are the authoritative targets.
+    # A macOS failure is therefore surfaced but does not gate the workflow.
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            experimental: false
+          - os: windows-latest
+            experimental: false
+          - os: macos-latest
+            experimental: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: go.mod
+
+      - name: Show toolchain
+        run: go version
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./... -count=1 -timeout 10m

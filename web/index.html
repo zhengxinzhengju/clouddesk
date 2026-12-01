@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CloudDesk 云桌面控制台</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">CD</span>
+      <div>
+        <h1>CloudDesk 控制台</h1>
+        <p class="muted">MVP 演示版 · 管理平面 REST + 会话平面 WSS</p>
+      </div>
+    </div>
+    <div class="settings">
+      <label>管理平面
+        <input id="mgmt-base" type="text" placeholder="留空表示同源，例如 http://127.0.0.1:8080" />
+      </label>
+      <label>信令地址
+        <input id="session-url" type="text" value="ws://127.0.0.1:8443/ws" />
+      </label>
+      <label>访问令牌
+        <input id="api-token" type="password" autocomplete="off" placeholder="Bearer token（未启用鉴权时留空）" />
+      </label>
+      <button id="refresh" class="btn">刷新</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel instances">
+      <div class="panel-head">
+        <h2>实例列表</h2>
+        <span id="instance-count" class="pill">0</span>
+      </div>
+      <div id="instance-list" class="cards"></div>
+      <p class="hint">开关机按钮按 requestId 幂等：请求未返回前重复点击复用同一个 requestId，不会重复受理。</p>
+    </section>
+
+    <section class="panel connect">
+      <div class="panel-head">
+        <h2>连接面板</h2>
+        <span id="session-state" class="badge off">未连接</span>
+      </div>
+      <p class="muted" id="selected-instance">未选择实例（在左侧点击「连接」）</p>
+      <div class="video-placeholder">
+        <div>
+          <strong>视频区占位</strong>
+          <p class="muted">真实视频流由 minirtc 引擎经防腐层接入（后续批次）</p>
+        </div>
+      </div>
+      <div class="row">
+        <button id="end-session" class="btn danger" disabled>结束会话</button>
+      </div>
+      <div id="signal-log" class="log" aria-live="polite"></div>
+    </section>
+
+    <section class="panel transfers">
+      <div class="panel-head">
+        <h2>文件传输</h2>
+        <span class="pill" id="transfer-count">0</span>
+      </div>
+      <div class="row">
+        <input id="file-input" type="file" />
+      </div>
+      <p class="hint">本地计算 SHA-256 后入列；HTTP 上传接口在后续批次接入（当前展示传输状态列表）。</p>
+      <table class="table">
+        <thead>
+          <tr><th>文件</th><th>大小</th><th>SHA-256</th><th>状态</th></tr>
+        </thead>
+        <tbody id="transfer-body"></tbody>
+      </table>
+    </section>
+
+    <section class="panel audit">
+      <div class="panel-head">
+        <h2>审计时间线</h2>
+        <select id="audit-type">
+          <option value="">全部类型</option>
+          <option value="power.on">power.on</option>
+          <option value="power.off">power.off</option>
+          <option value="session.connect">session.connect</option>
+          <option value="session.disconnect">session.disconnect</option>
+          <option value="session.kick">session.kick</option>
+        </select>
+      </div>
+      <ul id="audit-list" class="timeline"></ul>
+    </section>
+  </main>
+
+  <footer class="footer muted">
+    <span id="auth-status" class="auth-status pending">鉴权状态未知</span>
+    <span>· CORS 白名单：localhost / 127.0.0.1（端口按前缀匹配）；令牌仅存本地 localStorage</span>
+  </footer>
+
+  <script src="auth.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
