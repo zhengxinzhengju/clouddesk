@@ -182,12 +182,12 @@ func qaAppendCommands(t *testing.T, store *JSONLStore, prefix string, n int) {
 	}
 }
 
-// TestQA_S2_AppendAddsExactlyOneLine pins the write-amplification invariant:
+// TestQA_GateAppendWritesExactlyOneLine pins the write-amplification invariant:
 // one successful append must add exactly one line to the file, even when the
 // store sits right at the compaction boundary. Before the S-2 fix every append
 // past maxLines rewrote the entire snapshot, so the file either exploded or was
 // truncated and rewritten (line count never simply advanced by one).
-func TestQA_S2_AppendAddsExactlyOneLine(t *testing.T) {
+func TestQA_GateAppendWritesExactlyOneLine(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.jsonl")
 	const maxLines, maxCmds = 100, 50
@@ -238,11 +238,11 @@ func TestQA_S2_AppendAddsExactlyOneLine(t *testing.T) {
 	}
 }
 
-// TestQA_S2_CompactionStaysAmortised pins the amortised cost: over 3*maxLines
+// TestQA_GateCompactionRewriteIsAmortized pins the amortised cost: over 3*maxLines
 // appends the file may shrink (one rewrite) only a handful of times. The
 // pre-fix behaviour was one rewrite per append, i.e. a shrink on every single
 // append, which this test would catch immediately.
-func TestQA_S2_CompactionStaysAmortised(t *testing.T) {
+func TestQA_GateCompactionRewriteIsAmortized(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.jsonl")
 	const maxLines, maxCmds = 100, 50
@@ -281,9 +281,13 @@ func TestQA_S2_CompactionStaysAmortised(t *testing.T) {
 			"amortised, the store is rewriting the snapshot roughly once per append",
 			rewrites, appends, previous)
 	}
+	// Cross-check that the measurement above is meaningful: at least one rewrite
+	// must actually have happened, which the store exposes by raising CompactAt().
+	// (Deliberately NOT measured with file mtime/inode: Windows timestamp
+	// granularity and write buffering make that flaky.)
 	if rewrites == 0 {
-		t.Logf("no rewrite observed in %d appends (final %d lines): the trigger has not been "+
-			"crossed yet with maxLines=%d", appends, previous, maxLines)
+		t.Fatalf("no rewrite observed in %d appends (final %d lines, CompactAt=%d): the test "+
+			"never crossed the trigger, so it proves nothing", appends, previous, store.CompactAt())
 	}
 	if previous > maxCmds+maxLines {
 		t.Fatalf("file grew to %d lines, above the documented bound %d", previous, maxCmds+maxLines)
@@ -350,5 +354,22 @@ func TestQA_M3_RequestIDLengthIsCapped(t *testing.T) {
 	}
 	if got := dedupSize(); got != 1 {
 		t.Fatalf("dedup table = %d entries after two rejected oversized ids, want 1", got)
+	}
+
+	// The cap must live in the manager too, not only in the HTTP handler: an
+	// embedded caller (demo, tooling, a future gRPC front end) calls PowerOn/
+	// PowerOff directly and must not be able to grow the dedup table either.
+	if _, err := power.PowerOff(inst.ID, strings.Repeat("z", oversized)); err == nil {
+		t.Fatalf("PowerManager.PowerOff accepted a %d-byte requestId; the cap exists only in "+
+			"the HTTP layer, so embedded callers can still blow up the dedup table", oversized)
+	}
+	if got := dedupSize(); got != 1 {
+		t.Fatalf("a rejected direct PowerOff changed the dedup table to %d entries, want 1", got)
+	}
+	if _, err := power.PowerOn(inst.ID, strings.Repeat("z", oversized)); err == nil {
+		t.Fatalf("PowerManager.PowerOn accepted a %d-byte requestId", oversized)
+	}
+	if got := dedupSize(); got != 1 {
+		t.Fatalf("a rejected direct PowerOn changed the dedup table to %d entries, want 1", got)
 	}
 }

@@ -261,7 +261,7 @@ func TestQA_D13_DialStillFailsFastWhenRejected(t *testing.T) {
 	}
 }
 
-// TestQA_S3_PendingCapRejectsBeforeHijack pins the S-3 invariant that the
+// TestQA_GatePendingHandshakeRejectedBeforeHijack pins the S-3 invariant that the
 // pre-authentication connection cap is enforced as a *real HTTP refusal* before
 // the upgrade: the third silent connection must receive 503 and must never see
 // a 101 switching-protocols response (or a Sec-WebSocket-Accept header). A
@@ -271,7 +271,7 @@ func TestQA_D13_DialStillFailsFastWhenRejected(t *testing.T) {
 //
 // The registration timeout is deliberately far beyond the test duration so the
 // reaper cannot mask the cap by freeing slots mid-test.
-func TestQA_S3_PendingCapRejectsBeforeHijack(t *testing.T) {
+func TestQA_GatePendingHandshakeRejectedBeforeHijack(t *testing.T) {
 	srv, ts := startTestServer(t, func(cfg *Config) {
 		cfg.MaxPendingConns = 2
 		cfg.RegisterTimeout = 30 * time.Second
@@ -319,5 +319,16 @@ func TestQA_S3_PendingCapRejectsBeforeHijack(t *testing.T) {
 	// A 503 must not advertise an upgrade either.
 	if strings.Contains(strings.ToLower(head), "upgrade: websocket") {
 		t.Fatalf("the refusal advertised an upgrade: %q", strings.TrimSpace(head))
+	}
+	// Positive proof that this is a real HTTP error response written by
+	// http.Error (not a silently dropped socket): the plain-text content type
+	// and the nosniff guard are what http.Error emits.
+	lowered := strings.ToLower(head)
+	if !strings.Contains(lowered, "content-type: text/plain") {
+		t.Fatalf("the 503 did not come from an HTTP error writer (no text/plain content type): %q",
+			strings.TrimSpace(head))
+	}
+	if !strings.Contains(lowered, "x-content-type-options: nosniff") {
+		t.Fatalf("the 503 lacks http.Error's nosniff guard: %q", strings.TrimSpace(head))
 	}
 }
