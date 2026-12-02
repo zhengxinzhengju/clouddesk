@@ -34,26 +34,30 @@ func TestSafeDestinationRejectsUnsafeNames(t *testing.T) {
 	cases := []struct {
 		name string
 		file string
+		win  bool // Windows-only hazard: a legal filename on POSIX
 	}{
-		{"empty", ""},
-		{"dot", "."},
-		{"dotdot", ".."},
-		{"traversal", "../evil.txt"},
-		{"nested traversal", "a/../../evil.txt"},
-		{"subdirectory", "sub/evil.txt"},
-		{"absolute unix", "/etc/passwd"},
-		{"absolute windows", `C:\Windows\evil.exe`},
-		{"reserved device", "CON.txt"},
-		{"reserved device lower", "lpt1.log"},
-		{"reserved device double extension", "NUL.tar.gz"},
-		{"reserved device with dots", "CON.report.docx"},
-		{"ntfs alternate data stream", "invoice.pdf:hidden.exe"},
-		{"ntfs stream attribute", "a.txt::$DATA"},
-		{"embedded NUL", "evil.txt\x00.png"},
-		{"embedded control byte", "tab\there.txt"},
+		{"empty", "", false},
+		{"dot", ".", false},
+		{"dotdot", "..", false},
+		{"traversal", "../evil.txt", false},
+		{"nested traversal", "a/../../evil.txt", false},
+		{"subdirectory", "sub/evil.txt", false},
+		{"absolute unix", "/etc/passwd", false},
+		{"absolute windows", `C:\Windows\evil.exe`, true},
+		{"reserved device", "CON.txt", false},
+		{"reserved device lower", "lpt1.log", false},
+		{"reserved device double extension", "NUL.tar.gz", false},
+		{"reserved device with dots", "CON.report.docx", false},
+		{"ntfs alternate data stream", "invoice.pdf:hidden.exe", true},
+		{"ntfs stream attribute", "a.txt::$DATA", true},
+		{"embedded NUL", "evil.txt\x00.png", false},
+		{"embedded control byte", "tab\there.txt", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.win && runtime.GOOS != "windows" {
+				t.Skipf("%q is only hostile on Windows (D-14: ':' and '\\' are legal filename bytes on POSIX)", tc.file)
+			}
 			if _, err := SafeDestination(dest, tc.file, []string{root}, nil); err == nil {
 				t.Errorf("SafeDestination(%q) accepted an unsafe name", tc.file)
 			}

@@ -26,20 +26,33 @@ func TestQASafeDestinationRejectsWindowsAttackShapes(t *testing.T) {
 	denied := DefaultDeniedRoots()
 
 	hostile := []string{
-		// Classic traversal.
-		"..", ".", "../evil.txt", `..\evil.txt`, "..\\..\\evil.txt",
-		"sub/evil.txt", `sub\evil.txt`, "./evil.txt",
-		// Absolute and volume-qualified.
-		`C:\Windows\System32\evil.dll`, "/etc/passwd", `D:evil.txt`, "C:evil.txt",
-		`\\?\C:\evil.txt`, `\\.\PhysicalDrive0`,
-		// UNC shares.
-		`\\server\share\evil.txt`, `//server/share/evil.txt`, `\\server\share`,
-		// Reserved device names, with and without extension.
+		// Classic traversal (forward slashes: hostile on every platform).
+		"..", ".", "../evil.txt", "..\\..\\evil.txt",
+		"sub/evil.txt", "./evil.txt",
+		// Absolute paths.
+		"/etc/passwd", "//server/share/evil.txt",
+		// Reserved device names, with and without extension. The stem match in
+		// validateNameChars is cross-platform, so these must be refused on
+		// POSIX too even though the names are legal files there.
 		"CON", "con", "NUL", "nul", "AUX", "PRN",
 		"COM1", "COM9", "LPT1", "LPT9",
 		"CON.txt", "nul.bin", "AUX.log", "com1.dat",
 		// Other shapes that must not slip through.
 		"", "   ",
+	}
+	// Windows-only hazards: on POSIX every one of these is a perfectly legal
+	// filename (D-14 keeps ':' legal off Windows, and backslashes are ordinary
+	// filename bytes there), so asserting rejection would fail the CI
+	// linux/macos runners.
+	hostileWindowsOnly := []string{
+		"..\\evil.txt", "..\\..\\evil.txt", `sub\evil.txt`,
+		`C:\Windows\System32\evil.dll`,
+		`D:evil.txt`, "C:evil.txt",
+		`\\?\C:\evil.txt`, `\\.\PhysicalDrive0`,
+		`\\server\share\evil.txt`, `\\server\share`,
+	}
+	if runtime.GOOS == "windows" {
+		hostile = append(hostile, hostileWindowsOnly...)
 	}
 	for _, name := range hostile {
 		resolved, err := SafeDestination(destDir, name, allowed, denied)

@@ -9,35 +9,77 @@ import (
 )
 
 // handleWS upgrades an HTTP request and starts the read loop.
+//
+// Admission model (P-2, fixing the S-3 TOCTOU): the MaxPendingConns check and
+// the slot reservation are atomic under the server mutex and happen *before*
+// the hijack. The old code counted only peers already inserted into the map,
+// so two concurrent handshakes could both pass a stale check and overshoot
+// the cap (observed on CI as a third pending connection receiving 101 instead
+// of 503). The reservation is always settled: converted into a real pending
+// peer, or released on upgrade failure or server shutdown.
+//
+// P-1: every wg.Add happens under the mutex that also guards the closing
+// flag, only after reading closing == false — so the adds are ordered before
+// Shutdown's wg.Wait and can never race it, no matter how late the handshake
+// finishes relative to Shutdown.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	// S-3: refuse the upgrade once too many connections sit in the
 	// pre-registration state, so a flood of idle clients cannot exhaust the
-	// process. The check happens before the hijack so the client gets a real
-	// HTTP status instead of a silently dropped socket.
-	if s.pendingCount() >= s.cfg.MaxPendingConns {
+	// process. In-flight handshakes hold reserved slots and are counted too.
+	if s.pendingCountLocked()+s.pendingReserved >= s.cfg.MaxPendingConns {
+		s.mu.Unlock()
 		http.Error(w, "too many pending connections", http.StatusServiceUnavailable)
 		return
 	}
+	s.pendingReserved++
+	s.mu.Unlock()
+
 	conn, err := upgradeWS(w, r)
 	if err != nil {
+		s.releasePendingSlot()
 		return
 	}
 	p := newPeer(s.seq.Add(1), conn)
 	s.mu.Lock()
+	if s.closing {
+		// Shutdown flipped the flag while the handshake was in flight: the
+		// connection is never registered, never counted by the wait group,
+		// and simply closed.
+		s.pendingReserved--
+		s.mu.Unlock()
+		_ = p.Close("server shutdown")
+		return
+	}
+	// The reservation becomes a real pre-registration peer.
+	s.pendingReserved--
 	s.peers[p.seq] = p
+	// D-11: both connection goroutines are part of the server wait group, so
+	// Shutdown cannot return while frames are still being written to a closed
+	// socket or a read loop is still consuming frames. Both adds share one
+	// critical section with the closing-flag read above (P-1).
+	s.wg.Add(2)
 	s.mu.Unlock()
-	// D-11: the write goroutine is part of the server wait group, so Shutdown
-	// cannot return while frames are still being written to a closed socket.
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		p.WriteLoop()
 	}()
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.readLoop(p)
 	}()
+}
+
+// releasePendingSlot returns a reserved pre-registration slot (P-2).
+func (s *Server) releasePendingSlot() {
+	s.mu.Lock()
+	s.pendingReserved--
+	s.mu.Unlock()
 }
 
 // readLoop consumes frames until the connection fails.

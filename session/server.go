@@ -106,14 +106,26 @@ type Server struct {
 	mux      *http.ServeMux
 	httpSrv  *http.Server
 
-	seq      atomic.Uint64
-	mu       sync.Mutex
-	peers    map[uint64]*peer
-	listener net.Listener
-	stop     chan struct{}
-	stopOnce sync.Once
-	sweepOne sync.Once
-	wg       sync.WaitGroup
+	seq   atomic.Uint64
+	mu    sync.Mutex
+	peers map[uint64]*peer
+	// closing is set under mu by Shutdown (P-1). Every wg.Add and every
+	// peers-map insertion happens under the same mutex only after reading
+	// closing == false, so the adds are ordered before Shutdown's wg.Wait and
+	// can never race it — http.Server.Shutdown does not wait for hijacked
+	// connections, which is exactly how an in-flight /ws handler used to slip
+	// past it.
+	closing bool
+	// pendingReserved counts pre-registration slots reserved for handshakes
+	// currently upgrading (P-2): the cap check and the reservation are atomic
+	// under mu, so concurrent handshakes cannot overshoot MaxPendingConns
+	// while their peers are not yet in the map.
+	pendingReserved int
+	listener        net.Listener
+	stop            chan struct{}
+	stopOnce        sync.Once
+	sweepOne        sync.Once
+	wg              sync.WaitGroup
 }
 
 // NewServer validates the configuration and builds the server.
@@ -171,7 +183,18 @@ func (s *Server) Handler() http.Handler {
 // startSweeper launches the sweep loop exactly once.
 func (s *Server) startSweeper() {
 	s.sweepOne.Do(func() {
-		s.wg.Add(1)
+		s.mu.Lock()
+		closing := s.closing
+		if !closing {
+			// Counted under the mutex that also guards the closing flag, so
+			// Shutdown's wg.Wait can never race this Add (P-1).
+			s.wg.Add(1)
+		}
+		s.mu.Unlock()
+		if closing {
+			// Shutdown already ran; never starting the sweeper is correct.
+			return
+		}
 		go s.sweepLoop()
 	})
 }
@@ -211,10 +234,21 @@ func (s *Server) Coordinator() *Coordinator { return s.coord }
 
 // Shutdown stops accepting connections, closes every peer and waits for the
 // goroutines to drain.
+//
+// P-1 ordering: the closing flag goes up under mu first, so no handleWS (or
+// startSweeper) can pass admission or add to the wait group after this point
+// — every such Add reads closing == false under the same mutex, which orders
+// it before this write and therefore before the wg.Wait below. Without this,
+// an in-flight /ws handshake (invisible to http.Server.Shutdown once
+// hijacked) could add to the wait group concurrently with the drain, racing
+// the WaitGroup and letting Shutdown return with live connection goroutines.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
 	s.stopOnce.Do(func() { close(s.stop) })
 	var httpErr error
 	if s.listener != nil {
@@ -266,6 +300,13 @@ func (s *Server) sweepLoop() {
 func (s *Server) pendingCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.pendingCountLocked()
+}
+
+// pendingCountLocked counts the pre-registration peers in the map; caller
+// holds mu. In-flight handshakes are not in the map yet and are tracked by
+// pendingReserved instead (P-2).
+func (s *Server) pendingCountLocked() int {
 	pending := 0
 	for _, p := range s.peers {
 		if p.Info().Role == "" {
