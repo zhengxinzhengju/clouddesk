@@ -99,7 +99,7 @@ transfer ID so the receiver answers with the chunks it already holds.
 | Command | Role | Configuration |
 |---|---|---|
 | `go run ./cmd/session-server` | Signaling server (`/ws`, TURN credentials) | `-addr`, `-heartbeat-timeout`, `-turn-ttl`, `-turn-urls`, `-max-sessions`; `CLOUDDESK_TURN_SECRET` is **required** and never hard-coded |
-| `go run ./cmd/mgmt-server` | Management REST API + web console | `-addr`, `-audit-file`, `-static-dir` (default `web`), `-session-addr`, `-seed N` |
+| `go run ./cmd/mgmt-server` | Management REST API + web console | `-addr`, `-audit-file`, `-audit-max-size` (MiB), `-audit-max-files`, `-static-dir` (default `web`), `-session-addr`, `-seed N`, `-max-store-lines`, `-max-store-cmds` (all flags with `CLOUDDESK_*` env fallbacks) |
 | `go run ./cmd/demo` | End-to-end walkthrough in one process | printed timeline + audit trail; exits non-zero if fewer than 5 audit events |
 
 ### Management plane REST (`mgmt/api.go`)
@@ -108,9 +108,23 @@ transfer ID so the receiver answers with the chunks it already holds.
 (`{action:"on"|"off", requestId}` — idempotent, 409 on illegal transition,
 404 on unknown instance) · `POST /api/instances/{id}/agent-ready` ·
 `POST /api/instances/{id}/shutdown-complete` · `GET /api/audit?instanceID=&type=&limit=&offset=` ·
-`GET /healthz` · `/` static assets. Errors are `{code, message}`. Since the
-hardening batch the API is token-guarded and CORS is a loopback whitelist — see
+`GET /livez` · `GET /readyz` · `GET /healthz` (deprecated) · `/` static assets. Errors
+are `{code, message}`. Since the hardening batch the API is token-guarded and
+CORS is a loopback whitelist — see
 [Security & persistence](#security--persistence-hardening-batch-r-4-r-3).
+
+#### Probe endpoints (E-1)
+
+| Endpoint | Semantics | Status |
+|---|---|---|
+| `GET /livez` | **Liveness only**: the process is up and serving. No dependency checks whatsoever — a restart can never repair a disk, so a degraded store must not become a liveness failure (restart storm). | always `200 {"status":"alive"}` |
+| `GET /readyz` | **Readiness**: `200 {"status":"ok"}` while the state store is healthy; `503 {"status":"degraded","store":…}` when it is not (S-4), so an orchestrator stops routing traffic but keeps the pod alive for inspection. | `200` / `503` |
+| `GET /healthz` | **Deprecated alias of `/readyz`** (kept for existing dashboards): identical status and body, plus `Deprecation: true`, `Sunset: <date>` and a `Warning` header naming the replacement. | `200` / `503` |
+
+Kubernetes wiring: `livenessProbe → GET /livez`, `readinessProbe → GET
+/readyz`. All three probes are exempt from token authentication (probes
+cannot carry credentials). `/healthz` is scheduled for removal at the
+advertised `Sunset` date (currently 2028-12-31).
 
 Request contract: bodies are capped at 64 KiB (an oversized body is truncated and
 therefore fails JSON decoding → `400 invalid_request`; a `413` contract is listed
@@ -135,7 +149,19 @@ turning into 200.
 Ring buffer (default 2000) plus optional JSONL file. Event types:
 `session.connect`, `session.disconnect`, `power.on`, `power.off`,
 `session.kick`. Fields: timestamp ms, type, instance ID, actor, IP, detail.
-Queries are newest-first with limit/offset pagination.
+Queries are newest-first with limit/offset pagination — they read the
+in-memory ring only and are therefore unaffected by file rotation.
+
+**File rotation (E-2):** the JSONL mirror is size-rotated instead of growing
+forever. Defaults: 10 MiB per file (`DefaultAuditMaxSizeBytes`), 5 generations
+(`<file>.1` … `<file>.5`, oldest deleted). Crossing the threshold closes the
+active file, shifts the chain and installs a fresh active file through
+`<file>.tmp` + rename, so readers only ever observe a complete file. The
+rotation runs on a lock separate from the ring, so queries never block on
+disk work. Operator knobs (flag, env fallback): `-audit-max-size` (MiB) /
+`CLOUDDESK_AUDIT_MAX_SIZE`, `-audit-max-files` / `CLOUDDESK_AUDIT_MAX_FILES`;
+invalid values WARN and fall back to the defaults. An existing oversized file
+picked up on restart rotates on its first record.
 
 ### Plane wiring (`session/mgmtadapter.go` + `mgmt/bridge.go`)
 
@@ -171,7 +197,7 @@ and never echoed in a response.
 
 | Plane | Config | Accepted forms | Exempt |
 |---|---|---|---|
-| Management REST (`mgmt/auth.go`) | `AuthConfig{APIToken, AdminToken, Disabled}` ← `-api-token` / `-admin-token` / `-auth-disabled`, `CLOUDDESK_API_TOKEN` / `CLOUDDESK_ADMIN_TOKEN` (flag beats env) | `Authorization: Bearer <token>`, `X-API-Key: <token>` | `GET /healthz`, every non-`/api` path (the static console), `OPTIONS` preflights |
+| Management REST (`mgmt/auth.go`) | `AuthConfig{APIToken, AdminToken, Disabled}` ← `-api-token` / `-admin-token` / `-auth-disabled`, `CLOUDDESK_API_TOKEN` / `CLOUDDESK_ADMIN_TOKEN` (flag beats env) | `Authorization: Bearer <token>`, `X-API-Key: <token>` | `GET /livez`, `GET /readyz`, `GET /healthz` (deprecated), every non-`/api` path (the static console), `OPTIONS` preflights |
 | Signaling WS (`session/handlers.go`) | `Config.AuthToken` ← `-auth-token` / `CLOUDDESK_SESSION_TOKEN` | `register.data.token` | nothing (the token is checked before any other register field) |
 
 Behaviour matrix (`mgmt.NewAPIWithConfig`, S-1 semantics — four postures ×
@@ -189,6 +215,14 @@ four endpoint classes):
 | | `APIToken` | 200 | 200 | **401** (admin required) | 200 |
 | | `AdminToken` | **401** | **401** | 200 | 200 |
 | any posture with `-auth-disabled` | anything | 200 | 200 | 200 | 200 |
+
+The `GET /healthz` column is the deprecated alias of `/readyz` (E-1); its
+status codes are identical to readiness. This table is double-locked: the
+executable copy lives in `mgmt/regression_doc_test.go`
+(`TestRegression_N1_AuthMatrixMatchesDocumentation`), and
+`mgmt/docsync_test.go` parses this very markdown table back and compares it
+cell by cell — editing the doc without the code (or vice versa) turns CI red
+with the exact disagreeing cell.
 
 Invariant: **`AdminToken` is an audit credential only — it never authorises the
 instance or power routes**, and a wrong/missing credential is always
@@ -288,6 +322,16 @@ listener opens, demo instances are seeded only when the store is empty, and the
 handle is synced (`Close`) on shutdown. Startup logs the replay summary
 (instances / commands / interrupted / corrupted lines).
 
+**Store capacity flags (E-3):** the compaction bounds are operator-tunable
+since batch E — `-max-store-lines` (default 4096) and `-max-store-cmds`
+(default 10000), with env fallbacks `CLOUDDESK_MAX_STORE_LINES` /
+`CLOUDDESK_MAX_STORE_CMDS`. Non-positive or unparsable values WARN and fall
+back to the defaults; the effective pair is logged at startup. The flags feed
+`OpenJSONLStoreWithLimits`, and a process-level regression test
+(`cmd/mgmt-server/main_test.go`,
+`TestMgmtServer_StoreLimitFlagsReachTheStore`) drives the real binary with
+tiny limits to prove the wiring compacts.
+
 ## Hardening batch D2 (technical debt D-7…D-14)
 
 | Item | Where | Behaviour now |
@@ -347,9 +391,10 @@ Items fixed in the hardening batches are deliberately absent from this list.
 3. **No HTTP upload endpoint for the console.** `web/app.js` hashes files
    locally and lists them; the browser → agent upload path arrives with the
    transfer-plane integration.
-4. **Audit storage is memory-first.** A ring buffer (2000) plus optional JSONL
-   mirror; there is no retention policy, rotation or query engine beyond
-   limit/offset — a real deployment ships the JSONL to a log store.
+4. **Audit storage is memory-first.** A ring buffer (2000) plus a rotated
+   JSONL mirror (E-2: 10 MiB × 5 generations, CLI-tunable); there is no
+   query engine beyond limit/offset and no archival/compression — a real
+   deployment still ships the JSONL chain to a log store.
 5. **Signaling transport is hand-rolled.** `session/ws*` implements RFC 6455
    without fragmentation and without extensions (`permessage-deflate`); 8 MiB
    frame cap. `gorilla/websocket` could not be fetched when the batch was built.
@@ -363,11 +408,6 @@ Items fixed in the hardening batches are deliberately absent from this list.
    `413 {code:"payload_too_large"}` is a client-visible contract change that also
    needs the e2e/keep-alive tests updated (MaxBytesReader sets
    `Connection: close`); it is parked deliberately, not forgotten.
-9. **`/healthz` doubles as liveness and readiness.** A degraded store makes it
-   answer `503`, which is right for readiness but wrong for a Kubernetes liveness
-   probe (a restart cannot fix a disk problem and would cause a restart storm).
-   Split into `/livez` (always 200) and `/readyz` (503 when degraded) before
-   running under a probe-driven orchestrator.
 
 ## Round-2 review fixes (S-1…S-4)
 
@@ -387,3 +427,13 @@ caches cannot replay a granted CORS variant to a different origin.
 Deployment note: a degraded store requires an operator restart (or a fixed
 disk/permissions) to clear; the process intentionally keeps serving reads rather
 than exiting, so the audit trail and instance list stay observable.
+
+## Ops readiness (batch E: E-1…E-5)
+
+| Item | Where | Behaviour now |
+|---|---|---|
+| **E-1** probe split | `mgmt/api_probes.go` (`/livez`, `/readyz`, deprecated `/healthz` alias), `mgmt/auth.go` (exemptions) | Liveness (`/livez`) is always 200 and checks nothing; readiness (`/readyz`) reports the S-4 degraded-store 503. `/healthz` keeps its historical 200/503 contract byte-for-byte plus `Deprecation: true` / `Sunset` / `Warning` headers. K8s: `livenessProbe → /livez`, `readinessProbe → /readyz`. |
+| **E-2** audit rotation | `mgmt/audit.go` (`NewAuditLogWithRotation`, `rotateLocked`), `cmd/mgmt-server` (`-audit-max-size`, `-audit-max-files`) | The JSONL mirror rotates at a size threshold (default 10 MiB) keeping a generation chain (default 5, oldest deleted) via tmp+rename; the ring and queries are untouched by rotation (separate lock). |
+| **E-3** store capacity CLI | `cmd/mgmt-server` (`-max-store-lines`, `-max-store-cmds` + `CLOUDDESK_MAX_STORE_*`), `resolveStoreLimits` | `OpenJSONLStoreWithLimits` is finally reachable from the CLI; invalid values WARN and fall back; effective values logged at startup; verified by a real-process e2e that forces compaction. |
+| **E-4** assembly tests + X-API-Key matrix | `cmd/mgmt-server/main_test.go` (`resolveAuthConfig` seam), `mgmt/regression_doc_test.go` | The flag/env → `AuthConfig` assembly is extracted from `main` into `resolveAuthConfig` (zero behaviour change) and pinned: flag beats env, empty flag falls back, `-auth-disabled` overrides everything, admin-only = AuditOnly, dual tokens. The auth matrix gains X-API-Key rows (incl. "admin key never unlocks instances"). |
+| **E-5** doc↔code lock | `mgmt/docsync_test.go` (`TestDocSync_AuthMatrixMatchesArchitectureDoc`) | The behaviour-matrix markdown table is really read from `docs/ARCHITECTURE.md` and compared cell by cell against the executable matrix. Doc edits without code (or the reverse) fail CI naming the exact posture/credential/endpoint cell. |

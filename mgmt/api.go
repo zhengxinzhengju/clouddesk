@@ -56,7 +56,7 @@ func NewAPIWithConfig(cfg APIConfig, registry *InstanceRegistry, power *PowerMan
 		mux:      http.NewServeMux(),
 	}
 	staticDir := cfg.StaticDir
-	api.mux.HandleFunc("GET /healthz", api.handleHealth)
+	registerProbeRoutes(api.mux, api)
 	registerAPIRoutes(api.mux, api)
 	var root http.Handler = http.HandlerFunc(api.handleRoot)
 	if staticDir != "" {
@@ -76,7 +76,8 @@ func NewAPIWithConfig(cfg APIConfig, registry *InstanceRegistry, power *PowerMan
 // Handler returns the HTTP handler. CORS wraps authentication so that a 401
 // body stays readable by a whitelisted browser origin; the route table runs
 // last. CORS answers OPTIONS preflights itself, and authentication exempts
-// /healthz plus the static console assets.
+// the probe endpoints (/livez, /readyz, /healthz) plus the static console
+// assets.
 func (a *API) Handler() http.Handler {
 	inner := a.auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// ServeMux resolves escaped slashes before matching, so a request for
@@ -138,20 +139,6 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 // writeError writes the uniform error body.
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, errorResponse{Code: code, Message: message})
-}
-
-// handleHealth reports liveness. A degraded store turns it into a 503: the
-// process is alive but a restart would silently re-execute commands that were
-// never persisted (S-4).
-func (a *API) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	if degraded, reason := a.power.Degraded(); degraded {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"status": "degraded",
-			"store":  reason,
-		})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 // requireHealthyStore refuses a mutating request while persistence is degraded:

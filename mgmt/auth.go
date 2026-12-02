@@ -95,8 +95,9 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 // Middleware wraps next with the authentication check.
 //
 // Exemptions: CORS preflights (they cannot carry Authorization by design),
-// /healthz (liveness probes) and non-/api paths (the static console, which
-// needs no credential to be *served* — its calls to /api still need one).
+// the probe endpoints /livez, /readyz and the deprecated /healthz alias
+// (E-1), and non-/api paths (the static console, which needs no credential to
+// be *served* — its calls to /api still need one).
 func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !a.cfg.Enabled() || r.Method == http.MethodOptions || publicPath(r.URL.Path) {
@@ -137,7 +138,11 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 // publicPath reports whether a path is exempt from authentication.
 func publicPath(path string) bool {
 	switch path {
-	case "", "/", "/index.html", "/app.js", "/styles.css", "/favicon.ico", "/healthz":
+	// Probe endpoints: an orchestrator's probes cannot carry credentials
+	// (E-1). /livez and /readyz are the canonical pair; /healthz is the
+	// deprecated alias.
+	case "", "/", "/index.html", "/app.js", "/styles.css", "/favicon.ico",
+		"/livez", "/readyz", "/healthz":
 		return true
 	}
 	// Everything outside /api is static console assets.

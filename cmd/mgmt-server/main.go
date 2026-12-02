@@ -8,7 +8,9 @@
 //
 // Durability (R-3): instance states and the requestId dedup table are appended
 // to <data-dir>/state.jsonl and replayed on start, so a retried requestId
-// cannot boot the same desktop twice after a restart.
+// cannot boot the same desktop twice after a restart. The compaction bounds
+// are operator-tunable since batch E: -max-store-lines / -max-store-cmds
+// (E-3).
 package main
 
 import (
@@ -32,6 +34,8 @@ import (
 func main() {
 	addr := flag.String("addr", envOr("CLOUDDESK_MGMT_ADDR", "127.0.0.1:8080"), "REST listen address")
 	auditFile := flag.String("audit-file", envOr("CLOUDDESK_AUDIT_FILE", ""), "JSONL audit file (empty = memory only)")
+	auditMaxSize := flag.Int("audit-max-size", envInt("CLOUDDESK_AUDIT_MAX_SIZE", 10), "audit rotation threshold per file, in MiB")
+	auditMaxFiles := flag.Int("audit-max-files", envInt("CLOUDDESK_AUDIT_MAX_FILES", 5), "rotated audit generations kept before the oldest is deleted")
 	staticDir := flag.String("static-dir", envOr("CLOUDDESK_STATIC_DIR", "web"), "static assets directory served at /")
 	sessionAddr := flag.String("session-addr", envOr("CLOUDDESK_SESSION_ADDR", ""), "signaling server address (shown to clients)")
 	dataDir := flag.String("data-dir", envOr("CLOUDDESK_DATA_DIR", "./data"), "persistence directory (state.jsonl)")
@@ -40,17 +44,19 @@ func main() {
 	adminToken := flag.String("admin-token", "", "admin bearer token for /api/audit (fallback $CLOUDDESK_ADMIN_TOKEN)")
 	authDisabled := flag.Bool("auth-disabled", envBool("CLOUDDESK_AUTH_DISABLED"), "disable API authentication entirely (dev only)")
 	corsAllowAll := flag.Bool("cors-allow-all", envBool("CLOUDDESK_CORS_ALLOW_ALL"), "echo CORS '*' for every origin (dev only)")
+	maxStoreLines := flag.Int("max-store-lines", envInt("CLOUDDESK_MAX_STORE_LINES", mgmt.DefaultMaxStoreLines), "state.jsonl compaction threshold in lines (E-3)")
+	maxStoreCmds := flag.Int("max-store-cmds", envInt("CLOUDDESK_MAX_STORE_CMDS", mgmt.DefaultMaxStoreCmds), "power-command outcomes kept by compaction (E-3)")
 	flag.Parse()
 
 	// Flags win over the environment (an explicitly empty flag falls back).
-	authCfg := mgmt.AuthConfig{
-		APIToken:   firstNonEmpty(*apiToken, os.Getenv("CLOUDDESK_API_TOKEN")),
-		AdminToken: firstNonEmpty(*adminToken, os.Getenv("CLOUDDESK_ADMIN_TOKEN")),
-		Disabled:   *authDisabled,
-	}
+	authCfg := resolveAuthConfig(*apiToken, *adminToken, *authDisabled, os.Getenv)
 	logSecurityPosture(authCfg, *corsAllowAll)
 
-	store, err := mgmt.OpenJSONLStore(filepath.Join(*dataDir, "state.jsonl"), 0)
+	maxLines, maxCmds := resolveStoreLimits(*maxStoreLines, *maxStoreCmds)
+	log.Printf("mgmt-server: store limits: max-lines=%d, max-cmds=%d (state.jsonl compacts past %d lines, keeping %d command outcomes)",
+		maxLines, maxCmds, maxLines, maxCmds)
+
+	store, err := mgmt.OpenJSONLStoreWithLimits(filepath.Join(*dataDir, "state.jsonl"), maxLines, maxCmds)
 	if err != nil {
 		log.Fatalf("mgmt-server: %v", err)
 	}
@@ -72,7 +78,9 @@ func main() {
 		filepath.Join(*dataDir, "state.jsonl"), report.Instances, report.Commands,
 		len(report.Interrupted), store.Skipped())
 
-	audit, err := mgmt.NewAuditLog(mgmt.DefaultAuditCapacity, *auditFile)
+	auditMaxBytes, auditFiles := resolveAuditRotation(*auditMaxSize, *auditMaxFiles)
+	log.Printf("mgmt-server: audit rotation: %d MiB per file, %d generation(s) kept", auditMaxBytes>>20, auditFiles)
+	audit, err := mgmt.NewAuditLogWithRotation(mgmt.DefaultAuditCapacity, *auditFile, auditMaxBytes, auditFiles)
 	if err != nil {
 		log.Fatalf("mgmt-server: %v", err)
 	}
@@ -122,6 +130,50 @@ func main() {
 	log.Print("mgmt-server stopped")
 }
 
+// resolveAuthConfig assembles the security posture from the flags and the
+// environment (flag beats env; an explicitly empty flag falls back to the env
+// value; both are trimmed). This is the assembly seam the regression tests
+// pin (N-1 gap b, E-4): the library-level auth matrix can be green while the
+// flag/env wiring is broken, so the wiring gets its own tests instead of
+// living inline in main.
+func resolveAuthConfig(apiTokenFlag, adminTokenFlag string, authDisabled bool, getenv func(string) string) mgmt.AuthConfig {
+	return mgmt.AuthConfig{
+		APIToken:   firstNonEmpty(apiTokenFlag, getenv("CLOUDDESK_API_TOKEN")),
+		AdminToken: firstNonEmpty(adminTokenFlag, getenv("CLOUDDESK_ADMIN_TOKEN")),
+		Disabled:   authDisabled,
+	}
+}
+
+// resolveStoreLimits validates the store capacity flags (E-3): non-positive
+// values fall back to the library defaults with a WARN, because a typo like
+// -max-store-cmds=0 must never silently disable retention.
+func resolveStoreLimits(maxLines, maxCmds int) (int, int) {
+	if maxLines <= 0 {
+		log.Printf("WARN: -max-store-lines=%d 无效（需为正整数），回落到默认值 %d", maxLines, mgmt.DefaultMaxStoreLines)
+		maxLines = mgmt.DefaultMaxStoreLines
+	}
+	if maxCmds <= 0 {
+		log.Printf("WARN: -max-store-cmds=%d 无效（需为正整数），回落到默认值 %d", maxCmds, mgmt.DefaultMaxStoreCmds)
+		maxCmds = mgmt.DefaultMaxStoreCmds
+	}
+	return maxLines, maxCmds
+}
+
+// resolveAuditRotation validates the audit rotation flags (E-2): sizeMiB is
+// converted to bytes and non-positive values fall back to the defaults with a
+// WARN.
+func resolveAuditRotation(sizeMiB, maxFiles int) (maxBytes int64, files int) {
+	if sizeMiB <= 0 {
+		log.Printf("WARN: -audit-max-size=%d 无效（需为正的 MiB 数），回落到默认值 10 MiB", sizeMiB)
+		sizeMiB = 10
+	}
+	if maxFiles <= 0 {
+		log.Printf("WARN: -audit-max-files=%d 无效（需为正整数），回落到默认值 5", maxFiles)
+		maxFiles = 5
+	}
+	return int64(sizeMiB) << 20, maxFiles
+}
+
 // logSecurityPosture prints the effective security settings (and every WARN
 // that an operator must not miss) before the listener opens.
 func logSecurityPosture(cfg mgmt.AuthConfig, corsAllowAll bool) {
@@ -158,6 +210,22 @@ func envOr(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// envInt returns a positive integer environment value, or the fallback when
+// unset or invalid (a WARN accompanies the fallback so an operator notices
+// the typo).
+func envInt(key string, fallback int) int {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed <= 0 {
+		log.Printf("WARN: %s=%q 不是正整数，回落到默认值 %d", key, value, fallback)
+		return fallback
+	}
+	return parsed
 }
 
 // envBool parses a boolean environment variable (false when unset/invalid).
